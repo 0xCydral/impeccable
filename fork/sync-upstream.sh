@@ -39,7 +39,7 @@ notify_stuck() {
 agent_fix() {
   local up prompt
   up="$(git rev-parse upstream/main)"
-  command -v claude >/dev/null || give_up "The claude CLI is not installed, so nobody tried the merge."
+  [ -x "$HOME/.local/bin/claude-hub" ] || give_up "claude-hub is not installed, so nobody tried the merge."
   [ "$(cat .agent-failed-upstream 2>/dev/null)" != "$up" ] || give_up "Claude already tried this commit and could not merge it."
   log "$1 Handing it to claude."
   prompt="You are in $dir, a clone of the fork 0xCydral/impeccable, in the middle of merging pbakaus/impeccable upstream/main into main.
@@ -49,11 +49,11 @@ Finish the merge:
 2. Edit skill/, never the generated harness mirrors; regenerate them with bun run build:release.
 3. Stage the result and commit. Keep the message 'chore(sync): merge upstream main' for the merge, and use a separate commit for any follow-up fix.
 Do not push, do not touch files outside $dir, and do not add AI attribution to commits."
-  # The agent reads untrusted upstream diffs, so it gets its own login and nothing else: no keys, tokens or
-  # SSH agent from this environment, and no tool beyond reading, editing, git and bun.
+  # The agent reads untrusted upstream diffs, so it gets the CLIProxy hub (claude-hub reads the hub key) and
+  # nothing else: no keys, tokens or SSH agent from this environment, and no tool beyond reading, editing, git
+  # and bun. The hub, not a single account's login, so an expired login no longer stops the merge.
   timeout 45m env -i HOME="$HOME" USER="$USER" PATH="$PATH" LANG="${LANG:-C.UTF-8}" TERM=dumb \
-    CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}" \
-    claude -p "$prompt" --model sonnet --permission-mode dontAsk \
+    "$HOME/.local/bin/claude-hub" -p "$prompt" --model sonnet --permission-mode dontAsk \
     --allowedTools "Read Edit Write Glob Grep Bash(git *) Bash(bun *) Bash(rtk git *)" \
     < /dev/null >> .agent.log 2>&1 || true # --allowedTools is variadic: the prompt must come first
   if [ -z "$(git ls-files -u)" ] && ! git rev-parse -q --verify MERGE_HEAD >/dev/null \
