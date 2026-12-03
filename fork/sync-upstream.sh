@@ -21,6 +21,31 @@ give_up() {
   exit 1
 }
 
+# depager comes first: a merge that breaks what depager adds to impeccable is never pushed or deployed.
+# Installs depager's blocks into a copy of the merged skill and checks each block landed, still sits
+# before "## Modes" (its anchor; without it the blocks fall to the end of the file), and links only to
+# reference files that exist.
+depager_gate() {
+  local tmp skill why="" m ref
+  command -v depager >/dev/null || give_up "depager is not installed, so the merge cannot be checked against it."
+  bun run build >/dev/null
+  tmp="$(mktemp -d)"
+  cp -r dist/universal/.claude/skills/impeccable "$tmp/impeccable"
+  depager skill install --target "$tmp" --force >/dev/null
+  skill="$tmp/impeccable/SKILL.md"
+  for m in svg fit sketch unslop premium picker; do
+    grep -q "<!-- depager:$m END -->" "$skill" || why+=" the $m block did not install;"
+  done
+  sed -n '/<!-- depager:picker END -->/,$p' "$skill" | grep -q '^## Modes' \
+    || why+=" the '## Modes' anchor is gone, so depager's blocks fall to the end of SKILL.md;"
+  for ref in $(sed -n '/<!-- depager:svg BEGIN -->/,/<!-- depager:picker END -->/p' "$skill" \
+      | grep -o 'reference/[a-z0-9-]*\.md' | sort -u); do
+    [ -f "$tmp/impeccable/$ref" ] || why+=" $ref is gone but depager's blocks link to it;"
+  done
+  rm -rf "$tmp"
+  [ -z "$why" ] || give_up "The merge breaks depager:$why"
+}
+
 # A persistent alert with buttons. notify-send -A waits for the click, and this oneshot unit's cgroup
 # is killed when it exits, so the waiting process runs in its own transient unit.
 notify_stuck() {
@@ -45,7 +70,7 @@ agent_fix() {
   prompt="You are in $dir, a clone of the fork 0xCydral/impeccable, in the middle of merging pbakaus/impeccable upstream/main into main.
 $1
 Finish the merge:
-1. Resolve every conflict keeping both sides: upstream's changes and the fork's own additions (fork/, the decision page's Save, Re-roll palette and Notes in crates/context/src/serve_question.rs and question_page.rs, and their lines in skill/reference/new-work.md and docs/CLI-CONTRACT.md). Never drop a fork feature to make a conflict go away.
+1. Resolve every conflict keeping both sides: upstream's changes and the fork's own additions (fork/, the decision page's Save, Re-roll palette and Notes in crates/context/src/serve_question.rs and question_page.rs, and their lines in skill/reference/new-work.md and docs/CLI-CONTRACT.md). Never drop a fork feature to make a conflict go away. depager comes first: take upstream's new features and fixes, but where upstream removes, renames or rewrites something depager builds on (the '## Modes' heading in SKILL.md, reference/craft-floor.md and the other reference files depager's blocks link to, serve-question's --start, --wait and --update and its payload and answer shapes), keep the fork's version. After you commit, the sync runs a depager check and refuses the push if any of that broke.
 2. Edit skill/, never the generated harness mirrors; regenerate them with bun run build:release.
 3. Stage the result and commit. Keep the message 'chore(sync): merge upstream main' for the merge, and use a separate commit for any follow-up fix.
 Do not push, do not touch files outside $dir, and do not add AI attribution to commits.
@@ -60,8 +85,9 @@ Tool limits: Bash allows only plain git and bun commands, one per call, run from
   if [ -z "$(git ls-files -u)" ] && ! git rev-parse -q --verify MERGE_HEAD >/dev/null \
     && git merge-base --is-ancestor "$up" HEAD \
     && [ -z "$(git status --porcelain --untracked-files=no)" ] \
-    && ! git diff origin/main HEAD | grep -Eq '^\+(<<<<<<<|>>>>>>>)( |$)' \
-    && git push -q origin main; then
+    && ! git diff origin/main HEAD | grep -Eq '^\+(<<<<<<<|>>>>>>>)( |$)'; then
+    depager_gate
+    git push -q origin main
     log "claude merged upstream ${up:0:9}; pushed $(git rev-parse --short HEAD)"
   else
     printf '%s\n' "$up" > .agent-failed-upstream
@@ -88,6 +114,7 @@ elif git merge -q --no-edit -m "chore(sync): merge upstream main" upstream/main;
   if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
     git add -u && git commit -q -m "chore(sync): regenerate the harness mirrors"
   fi
+  depager_gate
   git push -q origin main
   log "merged upstream $(git rev-parse --short upstream/main) into main"
 else
