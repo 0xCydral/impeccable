@@ -35,7 +35,7 @@ system, it writes nothing and tells you how to merge.
   --print   Print the seed as JSON instead of writing it (its DESIGN.md is in
             design_md), to merge into the design system you have.
 
-Needs an Impeccable account (impeccable login). Some worlds need Pro.
+Needs an Impeccable account (npx impeccable login). Some worlds need Pro.
 ";
 
 /// The seed's DESIGN.md carrying `world: "<id>"` in its frontmatter, the line
@@ -216,7 +216,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             }
         },
         Err(e) => {
-            io.err(&failure(&id, &e));
+            io.err(&failure(&id, &e, &io.env));
             return 1;
         }
     };
@@ -373,19 +373,20 @@ fn css_color(v: &str) -> Option<(u8, u8, u8)> {
     Some((enc(lin[0]), enc(lin[1]), enc(lin[2])))
 }
 
-fn failure(id: &str, e: &SessionError) -> String {
+pub(crate) fn failure(id: &str, e: &SessionError, env: &std::collections::HashMap<String, String>) -> String {
+    let run = crate::next_step::run_login(env);
     use crate::http::ApiError;
     match e {
         SessionError::NotSignedIn => {
-            "Using a world needs your Impeccable account. Run impeccable login, then try again.\n".into()
+            format!("Using a world needs your Impeccable account. {run}\n")
         }
         SessionError::Expired | SessionError::Api(ApiError::Status { status: 401, .. }) => {
-            "Your sign-in expired. Run impeccable login, then try again.\n".into()
+            format!("Your sign-in expired. {run}\n")
         }
         SessionError::Api(ApiError::Status { status: 403, code })
             if code.as_deref() == Some("insufficient_scope") =>
         {
-            "Using a world needs a fresh sign-in. Run impeccable login, then try again.\n".into()
+            format!("Using a world needs a fresh sign-in. {run}\n")
         }
         SessionError::Api(ApiError::Status { status: 403, .. }) => {
             format!("The world {id} needs Pro. {}\n", crate::pro::PRICING)

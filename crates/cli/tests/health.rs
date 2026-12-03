@@ -26,7 +26,21 @@ fn impeccable(env: &HashMap<String, String>, cwd: &Path, args: &[&str]) -> Comma
 }
 
 fn login(env: &HashMap<String, String>) {
-    let mut child = impeccable(env, Path::new(&env["IMPECCABLE_HOME"]), &["login", "--no-browser"])
+    login_with(env, &[]);
+}
+
+/// Every upload kind switched on, as `impeccable uploads on all` at the person's terminal saves it.
+fn consent(env: &HashMap<String, String>) {
+    let account = impeccable_account::config::Account::from_env(env).unwrap();
+    impeccable_account::uploads::seed(&account, &impeccable_account::uploads::Kind::ALL);
+}
+
+/// `extra`: `--force` for a second sign-in to an account already signed in.
+fn login_with(env: &HashMap<String, String>, extra: &[&str]) {
+    // The person's yes to every upload kind (REN-2530), saved before the sign-in so its scan may go too.
+    consent(env);
+    let args: Vec<&str> = ["login", "--no-browser"].iter().chain(extra).copied().collect();
+    let mut child = impeccable(env, Path::new(&env["IMPECCABLE_HOME"]), &args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -111,7 +125,8 @@ fn a_full_scan_uploads_counts_the_service_accepts_and_detect_is_unchanged() {
     let first = run(&env, &root, &["detect", "--json", "."]);
     let body = scans(&fake).pop().expect("one upload");
     assert_eq!(body["coverage"], "full");
-    // The repo's name from its remote, never the folder's (Paul, REN-1553, 10 Nov).
+    assert!(body.get("was").is_none(), "a repository that never had a local key names none");
+    // The repo's name from its remote, not its folder's.
     assert_eq!(body["label"], "my-site", "{body}");
     assert_eq!(body["filesScanned"], 4);
     assert!(body["findings"].as_u64().unwrap() >= 2, "{body}");
@@ -191,7 +206,7 @@ fn ci_telemetry_opt_outs_and_sync_off_send_nothing() {
     assert_eq!(fake.hits("/cli/v1/health/scans"), 1, "sync off");
     assert!(!String::from_utf8_lossy(&out.stderr).contains("Design health"));
     // The first upload (above) said so once; a second never does.
-    assert!(String::from_utf8_lossy(&quiet.stderr).contains("Design health: this scan's counts were saved"));
+    assert!(String::from_utf8_lossy(&quiet.stderr).contains("Saved this scan's counts to your"));
     assert!(run(&env, &root, &["health", "on"]).status.success());
     let out = run(&env, &root, &["detect", "."]);
     assert_eq!(fake.hits("/cli/v1/health/scans"), 2);
@@ -199,16 +214,16 @@ fn ci_telemetry_opt_outs_and_sync_off_send_nothing() {
 }
 
 #[test]
-fn a_sign_in_without_the_scope_is_told_once_and_forget_turns_sync_off() {
-    // Catches: nagging on every scan when the scope was declined, and a forgotten trend restarting on the next scan.
+fn a_denied_scan_reports_each_failure_and_forget_turns_sync_off() {
+    // Each failed upload says why it did not land; forget must still stop future uploads.
     let (fake, env) = signed_in("health-forget");
     let root = repo(&env, None);
     fake.knobs.lock().unwrap().health_denied = true;
     let first = run(&env, &root, &["detect", "."]);
     let second = run(&env, &root, &["detect", "."]);
-    let hint = "Saving to your Impeccable account needs a fresh sign-in. Run impeccable login to turn it on.";
+    let hint = "Not saved to Impeccable: this sign-in can't save scans. Run npx impeccable login.";
     assert!(String::from_utf8_lossy(&first.stderr).contains(hint));
-    assert!(!String::from_utf8_lossy(&second.stderr).contains(hint));
+    assert!(String::from_utf8_lossy(&second.stderr).contains(hint));
     // A repo without a remote keeps a random id outside the work tree:
     // nothing is written into the repo, whose files it controls (review F4).
     assert!(!root.join(".impeccable").exists());
@@ -291,7 +306,7 @@ fn a_quiet_scan_leaves_the_notice_for_the_next_one() {
     // Catches (review, Cursor): `detect --quiet` sending counts and using up the one notice that says so.
     let (fake, env) = signed_in("health-quiet");
     let root = repo(&env, Some("https://github.com/acme/my-site"));
-    let notice = "Design health: this scan's counts were saved";
+    let notice = "Saved this scan's counts to your";
     let quiet = run(&env, &root, &["detect", "--quiet", "."]);
     assert_eq!(fake.hits("/cli/v1/health/scans"), 1);
     assert!(!String::from_utf8_lossy(&quiet.stderr).contains(notice));
@@ -299,7 +314,7 @@ fn a_quiet_scan_leaves_the_notice_for_the_next_one() {
     assert!(String::from_utf8_lossy(&loud.stderr).contains(notice));
 
     fake.knobs.lock().unwrap().health_denied = true;
-    let hint = "Saving to your Impeccable account needs a fresh sign-in. Run impeccable login to turn it on.";
+    let hint = "Not saved to Impeccable: this sign-in can't save scans. Run npx impeccable login.";
     let quiet = run(&env, &root, &["detect", "--quiet", "."]);
     assert!(!String::from_utf8_lossy(&quiet.stderr).contains(hint));
     let loud = run(&env, &root, &["detect", "."]);
@@ -311,7 +326,7 @@ fn each_service_gives_its_own_notice() {
     // Catches (review, Greptile): a staging upload's notice hiding production's for the same sign-in count.
     let (staging, env) = signed_in("health-two-issuers");
     let root = repo(&env, Some("https://github.com/acme/my-site"));
-    let notice = "Design health: this scan's counts were saved";
+    let notice = "Saved this scan's counts to your";
     assert!(String::from_utf8_lossy(&run(&env, &root, &["detect", "."]).stderr).contains(notice));
     assert_eq!(staging.hits("/cli/v1/health/scans"), 1);
 
@@ -415,6 +430,89 @@ fn an_ignored_rule_starts_a_new_ruleset_however_it_is_spelled() {
     assert_ne!(all[0]["rules"], all[1]["rules"], "the ignore took effect");
     assert_ne!(all[0]["rulesetId"], all[1]["rulesetId"]);
     assert_eq!(all[1]["rulesetId"], all[2]["rulesetId"]);
+}
+
+#[test]
+fn a_repository_that_gains_an_origin_names_its_local_key_once() {
+    // Catches (REN-2047): a local repository pushed for the first time starting a
+    // second Foundations stream and city, with nothing telling the service which one it was.
+    let fake = Fake::start();
+    {
+        let mut k = fake.knobs.lock().unwrap();
+        k.health = true;
+        k.foundations = true;
+    }
+    let env = fake.env("health-was");
+    // As a person starts: a repository with a commit and no remote, signed in from inside it,
+    // so login's own scan gives it its local key.
+    let root = repo(&env, None);
+    git(&root, &["add", "-A"]);
+    git(&root, &["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "init"]);
+    login_in(&env, &root);
+    let local = scans(&fake)[0]["repoKey"].clone();
+    assert!(scans(&fake)[0].get("was").is_none(), "no origin yet, so nothing to hand over");
+
+    git(&root, &["remote", "add", "origin", "https://github.com/acme/my-site"]);
+    run(&env, &root, &["detect", "--json", "."]);
+    let pushed = scans(&fake).pop().unwrap();
+    assert_ne!(pushed["repoKey"], local);
+    assert_eq!(pushed["was"], local, "{pushed}");
+    assert_eq!(fake.record.lock().unwrap().foundations.last().unwrap()["was"], local);
+
+    // The service answered, so the next scan names no earlier key.
+    run(&env, &root, &["detect", "--json", "."]);
+    let next = scans(&fake).pop().unwrap();
+    assert_eq!(next["repoKey"], pushed["repoKey"]);
+    assert!(next.get("was").is_none(), "{next}");
+}
+
+/// A local repository signed in from inside, with a commit, then given an origin: (fake, env, root, local key).
+fn pushed_repo(name: &str, foundations: bool, critiques: bool) -> (Fake, HashMap<String, String>, PathBuf, serde_json::Value) {
+    let fake = Fake::start();
+    {
+        let mut k = fake.knobs.lock().unwrap();
+        k.health = true;
+        k.foundations = foundations;
+        k.critiques = critiques;
+    }
+    let env = fake.env(name);
+    let root = repo(&env, None);
+    git(&root, &["add", "-A"]);
+    git(&root, &["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "init"]);
+    login_in(&env, &root);
+    let local = scans(&fake)[0]["repoKey"].clone();
+    git(&root, &["remote", "add", "origin", "https://github.com/acme/my-site"]);
+    (fake, env, root, local)
+}
+
+#[test]
+fn a_failed_upload_keeps_naming_the_local_key() {
+    // Catches (#1662 review, Greptile): the saved local id dropped by an upload the service never took.
+    let (fake, env, root, local) = pushed_repo("health-was-retry", false, false);
+    fake.route("POST", "/cli/v1/health/scans", 500, vec![], "{}");
+    run(&env, &root, &["detect", "--json", "."]);
+    fake.knobs.lock().unwrap().routes.clear();
+    run(&env, &root, &["detect", "--json", "."]);
+    let retried = scans(&fake).pop().unwrap();
+    assert_eq!(retried["was"], local, "{retried}");
+}
+
+#[test]
+fn a_critique_saved_first_hands_the_local_key_over() {
+    // Catches (#1662 review, Greptile): only Health and Foundations shown to carry `was` and end it.
+    let (fake, env, root, local) = pushed_repo("health-was-critique", false, true);
+    std::fs::write(root.join("report.md"), "# Critique\n").unwrap();
+    let meta = r#"{"target":"Home","total_score":24,"max_score":40,"p0_count":0,"p1_count":0}"#;
+    let out = impeccable(&env, &root, &["critique-storage", "write", "home", "report.md"])
+        .env("IMPECCABLE_CRITIQUE_META", meta)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let critique = fake.record.lock().unwrap().critiques.last().cloned().unwrap();
+    assert_eq!(critique["was"], local, "{critique}");
+    run(&env, &root, &["detect", "--json", "."]);
+    let next = scans(&fake).pop().unwrap();
+    assert!(next.get("was").is_none(), "{next}");
 }
 
 #[test]
@@ -524,12 +622,12 @@ fn foundations_use_scan_evidence_and_the_health_opt_out() {
     assert_eq!(out.stderr, stalled.stderr);
     assert_eq!(out.status.code(), stalled.status.code());
     fake.knobs.lock().unwrap().foundations_denied = true;
-    login(&env);
+    login_with(&env, &["--force"]);
     let before = fake.hits("/cli/v1/foundations");
     run(&env, &root, &["detect", "--json", "."]);
     assert_eq!(fake.hits("/cli/v1/foundations"), before, "declined scope");
     fake.knobs.lock().unwrap().foundations_denied = false;
-    login(&env);
+    login_with(&env, &["--force"]);
     // Only a clean page left: the detector's classes pass as "none found".
     for file in [
         "contrast.html",
@@ -594,7 +692,7 @@ fn foundations_review_json_alias_preserves_the_health_notice() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("Design health:"));
     let out = run(&env, &root, &["detect", "."]);
     assert!(String::from_utf8_lossy(&out.stderr)
-        .contains("Design health: this scan's counts were saved"));
+        .contains("Saved this scan's counts to your"));
 }
 
 #[test]
@@ -742,7 +840,9 @@ fn design_forget_fences_a_late_success_response() {
         k.health = true;
         k.design = true;
     }
-    let env = fake.env("design-forget-race");
+    let mut env = fake.env("design-forget-race");
+    // `forget` waits 3 s for an upload holding the lock: the real budget must end first.
+    env.remove("IMPECCABLE_TEST_GIT_DEADLINE_MS");
     login(&env);
     let root = repo(&env, None);
     std::fs::write(root.join("DESIGN.md"), "# Site\n").unwrap();
@@ -892,7 +992,9 @@ fn design_has_one_two_second_response_budget() {
         k.health = true;
         k.design = true;
     }
-    let env = fake.env("design-response-budget");
+    let mut env = fake.env("design-response-budget");
+    // This test measures the real budget, so git keeps its real deadline.
+    env.remove("IMPECCABLE_TEST_GIT_DEADLINE_MS");
     login(&env);
     let root = repo(&env, None);
     std::fs::write(root.join("DESIGN.md"), "# Site\n").unwrap();
@@ -920,12 +1022,25 @@ fn design_refresh_can_finish_safely_after_detect_stops_waiting() {
         k.design = true;
         k.access_ttl = 0;
     }
-    let env = fake.env("design-renew-budget");
+    let mut env = fake.env("design-renew-budget");
+    // This test measures the real budget, so git keeps its real deadline.
+    env.remove("IMPECCABLE_TEST_GIT_DEADLINE_MS");
     login(&env);
     fake.knobs.lock().unwrap().access_ttl = 900;
+    // What detect costs on this machine, measured in a separate signed-out home
+    // so this account's state is untouched: a loaded Windows runner has spent
+    // the whole fixed allowance on process start and the scan alone (REN-2190).
+    let probe_env = fake.env("design-renew-baseline");
+    let probe = repo(&probe_env, None);
+    let baseline = std::time::Instant::now();
+    run(&probe_env, &probe, &["detect", "--json", "."]);
+    let baseline = baseline.elapsed();
     let root = repo(&env, None);
     std::fs::write(root.join("DESIGN.md"), "# Site\n").unwrap();
     run(&env, &root, &["health", "design", "on"]);
+    // Below the client's 30 s read timeout, so a stalled rotation cannot end by
+    // itself inside the window and pass this test for the wrong reason.
+    let allowance = (baseline + std::time::Duration::from_secs(3)).min(std::time::Duration::from_secs(25));
     let gate = fake.hold("/oauth/token");
     let mut scan = impeccable(&env, &root, &["detect", "--json", "."])
         .stdout(Stdio::null())
@@ -933,7 +1048,7 @@ fn design_refresh_can_finish_safely_after_detect_stops_waiting() {
         .spawn()
         .unwrap();
     fake.wait_for_hits("/oauth/token", 2);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let until = std::time::Instant::now() + allowance;
     let early = loop {
         if let Some(status) = scan.try_wait().unwrap() {
             break Some(status);
@@ -947,7 +1062,7 @@ fn design_refresh_can_finish_safely_after_detect_stops_waiting() {
     scan.wait().unwrap();
     assert!(
         early.is_some(),
-        "detect waited for a stalled token rotation"
+        "detect waited for a stalled token rotation (allowed {allowance:?}, baseline {baseline:?})"
     );
     assert!(
         run(&env, &root, &["whoami", "--json"]).status.success(),
@@ -992,7 +1107,8 @@ fn design_sync_reuses_health_repo_labels_and_omits_missing_ones() {
     for (i, (remote, expected)) in [
         (Some("git@GitHub.com:acme/my-site.git"), Some("my-site")),
         (Some("git@gitlab.com:group/sub/tool.git"), Some("tool")),
-        (None, None),
+        // No remote: the folder's name (Paul, REN-2028).
+        (None, Some("<folder>")),
         (Some("git@github.com:acme/repo\\secret.git"), None),
     ]
     .into_iter()
@@ -1023,6 +1139,7 @@ fn design_sync_reuses_health_repo_labels_and_omits_missing_ones() {
         let health = scans(&fake).pop().unwrap();
         assert_eq!(doc.get("label"), health.get("label"));
         match expected {
+            Some("<folder>") => assert_eq!(doc["label"].as_str(), root.file_name().and_then(|n| n.to_str())),
             Some(name) => assert_eq!(doc["label"], name),
             None => assert!(
                 doc.get("label").is_none(),
@@ -1089,7 +1206,7 @@ fn upload_features_share_one_grant_and_keep_independent_consent() {
 
     // A new grant can decline one feature without losing any other scope.
     fake.knobs.lock().unwrap().design_denied = true;
-    login(&env);
+    login_with(&env, &["--force"]);
     run(&env, &root, &["detect", "--json", "."]);
     assert_eq!(fake.record.lock().unwrap().designs.len(), 1);
     assert_eq!(fake.record.lock().unwrap().foundations.len(), 2);
@@ -1107,7 +1224,7 @@ fn design_notice_is_once_after_success_and_again_after_sign_in() {
     let env = fake.env("design-notice");
     login(&env);
     let root = repo(&env, None);
-    let notice = "Uploaded your DESIGN.md to your Impeccable account. It uploads again whenever it changes. To stop: impeccable health design off\n";
+    let notice = "Saved your DESIGN.md to your account, and again whenever it changes.\nTo stop: impeccable health design off\n";
     let hook = run(&env, &root, &["hook-before-edit"]);
     assert!(!String::from_utf8_lossy(&hook.stdout).contains(notice));
     assert!(!String::from_utf8_lossy(&hook.stderr).contains(notice));
@@ -1129,14 +1246,14 @@ fn design_notice_is_once_after_success_and_again_after_sign_in() {
         assert!(!String::from_utf8_lossy(&out.stdout).contains(notice));
     }
     assert_eq!(fake.hits("/cli/v1/design"), 5);
-    login(&env);
+    login_with(&env, &["--force"]);
     let out = run(&env, &root, &["detect", "."]);
     assert!(String::from_utf8_lossy(&out.stderr).contains(notice));
 }
 
 #[test]
 fn stale_design_and_foundations_grants_require_current_service_offering() {
-    let notice = "Saving to your Impeccable account needs a fresh sign-in. Run impeccable login to turn it on.";
+    let notice = "Saving to your Impeccable account needs a fresh sign-in. Run npx impeccable login to turn it on.";
     for feature in ["design", "foundations"] {
         let (fake, env) = signed_in(&format!("stale-{feature}"));
         let root = repo(&env, Some("https://github.com/acme/stale"));
@@ -1173,4 +1290,223 @@ fn stale_design_and_foundations_grants_require_current_service_offering() {
             metadata
         );
     }
+}
+
+/// `login` run from `cwd`; returns what it printed to stderr.
+fn login_in(env: &HashMap<String, String>, cwd: &Path) -> String {
+    consent(env);
+    let mut child = impeccable(env, cwd, &["login", "--no-browser"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut url = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut url)
+        .unwrap();
+    browser(url.trim());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn the_first_sign_in_inside_a_repo_scans_and_adds_it_once() {
+    // Catches: a new sign-in leaving the repository off the account until a second command, and rescans on every sign-in.
+    let fake = Fake::start();
+    {
+        let mut k = fake.knobs.lock().unwrap();
+        k.health = true;
+        k.foundations = true;
+    }
+    let env = fake.env("first-signin");
+    let root = repo(&env, Some("https://github.com/acme/my-site"));
+    let err = login_in(&env, &root);
+    assert!(err.contains("Added this repository to your account"), "{err}");
+    assert!(err.contains("Find it under Foundations"), "{err}");
+    assert_eq!(scans(&fake).len(), 1);
+    assert_eq!(fake.hits("/cli/v1/foundations"), 1);
+    // Nothing is written into the work tree.
+    assert!(!root.join(".impeccable").exists());
+
+    let again = login_in(&env, &root);
+    assert!(!again.contains("Added this repository"), "{again}");
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 1, "no rescan on a later sign-in");
+    assert_eq!(fake.hits("/cli/v1/foundations"), 1);
+
+    // From a subdirectory the repository is the same one.
+    login_in(&env, &root.join("sub"));
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 1);
+
+    // Forget clears the mark, so the next sign-in adds the repository again.
+    assert!(run(&env, &root, &["health", "forget"]).status.success());
+    assert!(run(&env, &root, &["health", "on"]).status.success());
+    let back = login_in(&env, &root);
+    assert!(back.contains("Added this repository"), "{back}");
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 2);
+}
+
+#[test]
+fn a_sign_in_outside_a_repo_scans_nothing_and_says_so() {
+    let fake = Fake::start();
+    fake.knobs.lock().unwrap().health = true;
+    let env = fake.env("first-signin-outside");
+    let err = login_in(&env, Path::new(&env["IMPECCABLE_HOME"]));
+    assert!(err.contains("Not in a repository, so nothing was scanned"), "{err}");
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 0);
+}
+
+#[test]
+fn a_sign_in_under_ci_or_with_sync_off_scans_nothing() {
+    let fake = Fake::start();
+    fake.knobs.lock().unwrap().health = true;
+    let env = fake.env("first-signin-ci");
+    let root = repo(&env, Some("https://github.com/acme/my-site"));
+    let mut ci = env.clone();
+    ci.insert("CI".into(), "true".into());
+    let err = login_in(&ci, &root);
+    assert!(!err.contains("Scanning"), "{err}");
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 0);
+    assert!(run(&env, &root, &["health", "off"]).status.success());
+    let err = login_in(&env, &root);
+    assert!(!err.contains("Scanning"), "{err}");
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 0);
+}
+
+#[test]
+fn a_failed_upload_keeps_the_sign_in_and_tries_again_next_time() {
+    let fake = Fake::start();
+    fake.knobs.lock().unwrap().health = true;
+    let route = ("POST".to_string(), "/cli/v1/health/scans".to_string());
+    fake.knobs.lock().unwrap().routes.insert(route.clone(), (500, vec![], vec![]));
+    let env = fake.env("first-signin-fail");
+    let root = repo(&env, Some("https://github.com/acme/my-site"));
+    let err = login_in(&env, &root);
+    assert!(err.contains("couldn't add it to your account just now"), "{err}");
+    fake.knobs.lock().unwrap().routes.remove(&route);
+    let err = login_in(&env, &root);
+    assert!(err.contains("Added this repository"), "{err}");
+}
+
+#[test]
+fn a_sign_in_the_service_gave_no_recording_scope_scans_nothing() {
+    // Catches: scanning a whole repository for an upload the grant can't make.
+    let fake = Fake::start();
+    let env = fake.env("first-signin-noscope");
+    let root = repo(&env, Some("https://github.com/acme/my-site"));
+    let err = login_in(&env, &root);
+    assert!(!err.contains("Scanning") && !err.contains("Not in a repository"), "{err}");
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 0);
+}
+
+#[test]
+fn a_repo_already_added_by_detect_is_not_scanned_again_at_sign_in() {
+    // Catches: an existing user's repository being rescanned on their next sign-in.
+    let (fake, env) = signed_in("first-signin-after-detect");
+    let root = repo(&env, Some("https://github.com/acme/my-site"));
+    run(&env, &root, &["detect", "--json", "."]);
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 1);
+    let err = login_in(&env, &root);
+    assert!(!err.contains("Scanning"), "{err}");
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 1);
+}
+
+#[test]
+fn a_telemetry_opt_out_stops_the_sign_in_scan_even_with_its_switch_on() {
+    // Catches (REN-2534): signing in overriding DO_NOT_TRACK; the opt-out beats the scan's own switch.
+    let fake = Fake::start();
+    fake.knobs.lock().unwrap().health = true;
+    let mut env = fake.env("first-signin-dnt");
+    env.insert("DO_NOT_TRACK".into(), "1".into());
+    let root = repo(&env, Some("https://github.com/acme/my-site"));
+    let err = login_in(&env, &root);
+    assert!(!err.contains("Sent its name"), "{err}");
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 0);
+    // Later scans honor it too.
+    run(&env, &root, &["detect", "--json", "."]);
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 0);
+}
+
+#[test]
+fn a_sign_in_in_a_repo_without_a_remote_sends_its_folders_name() {
+    // Catches: two local repositories both called "Local repository" in the app (Paul, REN-2028).
+    let fake = Fake::start();
+    fake.knobs.lock().unwrap().health = true;
+    let env = fake.env("first-signin-noremote");
+    let root = repo(&env, None);
+    let err = login_in(&env, &root);
+    assert!(err.contains("Sent its name, finding counts and foundations checks, never your code or file names."), "{err}");
+    assert_eq!(scans(&fake)[0]["label"].as_str(), root.file_name().and_then(|n| n.to_str()));
+}
+
+#[test]
+fn the_sign_in_scan_leaves_design_md_to_detect() {
+    // Catches: file contents uploading during sign-in with their one-time notice swallowed.
+    let fake = Fake::start();
+    {
+        let mut k = fake.knobs.lock().unwrap();
+        k.health = true;
+        k.design = true;
+    }
+    let env = fake.env("first-signin-design");
+    let root = repo(&env, Some("https://github.com/acme/my-site"));
+    std::fs::write(root.join("DESIGN.md"), "# Site\n").unwrap();
+    login_in(&env, &root);
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 1);
+    assert_eq!(fake.hits("/cli/v1/design"), 0);
+    let out = run(&env, &root, &["detect", "."]);
+    assert_eq!(fake.hits("/cli/v1/design"), 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Saved your DESIGN.md"));
+}
+
+#[test]
+fn foundations_alone_landing_counts_as_added() {
+    // The foundations request is the one that founds the city.
+    let fake = Fake::start();
+    {
+        let mut k = fake.knobs.lock().unwrap();
+        k.health = true;
+        k.foundations = true;
+        k.routes.insert(("POST".into(), "/cli/v1/health/scans".into()), (500, vec![], vec![]));
+    }
+    let env = fake.env("first-signin-foundations");
+    let root = repo(&env, Some("https://github.com/acme/my-site"));
+    let err = login_in(&env, &root);
+    assert!(err.contains("Added this repository"), "{err}");
+    assert_eq!(fake.hits("/cli/v1/foundations"), 1);
+    fake.knobs.lock().unwrap().routes.clear();
+    login_in(&env, &root);
+    assert_eq!(fake.hits("/cli/v1/foundations"), 1, "marked, no rescan");
+}
+
+#[test]
+fn login_help_never_scans() {
+    // Catches (review, Cursor): `login --help` exiting 0 and scanning the work tree.
+    let (fake, env) = signed_in("first-signin-help");
+    let root = repo(&env, Some("https://github.com/acme/my-site"));
+    for flag in ["--help", "-h"] {
+        let out = run(&env, &root, &["login", flag]);
+        assert!(out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("Scanning"), "{flag}");
+    }
+    assert_eq!(fake.hits("/cli/v1/health/scans"), 0);
+}
+
+#[test]
+fn a_sign_in_from_a_subdirectory_scans_with_the_root_config() {
+    // Catches (review, Cursor): the root's ignoreRules skipped because detect read config from the subdirectory.
+    let fake = Fake::start();
+    fake.knobs.lock().unwrap().health = true;
+    let env = fake.env("first-signin-subdir-config");
+    let root = repo(&env, Some("https://github.com/acme/my-site"));
+    std::fs::create_dir_all(root.join(".impeccable")).unwrap();
+    std::fs::write(root.join(".impeccable/config.json"), r#"{"detector":{"ignoreRules":["cream-palette"]}}"#).unwrap();
+    login_in(&env, &root.join("sub"));
+    run(&env, &root, &["health", "forget"]);
+    run(&env, &root, &["health", "on"]);
+    run(&env, &root, &["detect", "--json", "."]);
+    let all = scans(&fake);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0]["rules"], all[1]["rules"]);
+    assert_eq!(all[0]["rulesetId"], all[1]["rulesetId"]);
 }

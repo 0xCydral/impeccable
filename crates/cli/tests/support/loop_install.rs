@@ -16,17 +16,81 @@ fn platform_refuses_non_macos() {
     );
     assert!(check_platform("macos").is_ok());
     // Arguments are read before the platform check: usage is the same everywhere, and only real work is macOS-only.
-    let io = Io::stdio();
+    // A scratch home whose cached sign-in offer says closed (as production before launch): no network, no real home.
+    let (io, home) = offer_io("closed", false);
     assert!(run_inner(&["bogus".into()], &io, "", "linux")
         .unwrap_err()
         .starts_with("Usage: impeccable loop"));
     assert!(run_inner(&["--help".into()], &io, "", "linux")
         .unwrap()
         .starts_with("Usage: impeccable loop"));
+    // Catches (captain-4, REN-2886) a person off macOS before launch told only "macOS only": the command is always
+    // named, and nothing about an account or the Loop page while sign-in is closed.
+    let closed = run_inner(&["install".into()], &io, "", "linux").unwrap_err();
     assert_eq!(
-        run_inner(&["install".into()], &io, "", "linux").unwrap_err(),
-        "Impeccable Loop is only available on macOS."
+        closed,
+        "Impeccable Loop is only available on macOS.\nYour agents can still use Impeccable's tools here: `npx impeccable loop connect --mcp-only`."
     );
+    for word in ["Loop page", "sign", "account", "app.impeccable"] {
+        assert!(!closed.to_lowercase().contains(&word.to_lowercase()), "{word}: {closed}");
+    }
+    let _ = fs::remove_dir_all(home);
+}
+
+/// An Io on a scratch IMPECCABLE_HOME whose cached sign-in offer is `offered`, current for the day.
+fn offer_io(tag: &str, offered: bool) -> (Io, PathBuf) {
+    let home = std::env::temp_dir().join(format!("impeccable-loop-offer-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let env: std::collections::HashMap<String, String> = [("IMPECCABLE_HOME".to_string(), home.display().to_string())].into();
+    let account = impeccable_account::config::Account::from_env(&env).unwrap();
+    fs::create_dir_all(account.dir()).unwrap();
+    fs::write(account.dir().join("sign-in-offered"), format!("{} 9999999999\n", u8::from(offered))).unwrap();
+    let (io, _captured) = Io::captured("", home.clone(), env);
+    (io, home)
+}
+
+// Catches (REN-2886) a person off macOS told only "macOS only", with no word that their agents can still use
+// Impeccable, and that line shown before sign-in opens.
+#[test]
+fn off_macos_points_at_the_mcp_server_only_while_sign_in_is_offered() {
+    let (io, home) = offer_io("open", true);
+    // Production's account: the Loop page's address comes from its app.
+    assert_eq!(
+        run_inner(&["install".into()], &io, "", "windows").unwrap_err(),
+        "Impeccable Loop is only available on macOS.\nYour agents can still ask you questions here, and you answer them on your Loop page (https://app.impeccable.style/app/-/loop): `npx impeccable loop connect --mcp-only`."
+    );
+    // Catches (REN-2886, #1832 review) `loop connect` and `loop status` off macOS stopping at "only available on
+    // macOS" with no way on, through the same entry point people run (`run` handles connect before `run_inner`).
+    for verb in [vec!["connect"], vec!["connect", "--agent", "codex"], vec!["status"]] {
+        let args: Vec<String> = verb.iter().map(|s| s.to_string()).collect();
+        let (mut io, captured) = Io::captured("", home.clone(), io.env.clone());
+        assert_eq!(run_on(&args, &mut io, "linux"), 1, "{verb:?}");
+        drop(io);
+        let err = String::from_utf8_lossy(&captured.stderr.borrow()).into_owned();
+        assert!(err.contains("loop connect --mcp-only"), "{verb:?}: {err}");
+    }
+    // Catches (#1850 review) the --json forms keeping the bare "only available on macOS" while the text forms
+    // name the way on: the same error, in `error`.
+    let json_error = |io: &Io, cwd: &PathBuf, verb: &[&str]| {
+        let args: Vec<String> = verb.iter().map(|s| s.to_string()).collect();
+        let (mut io, captured) = Io::captured("", cwd.clone(), io.env.clone());
+        assert_eq!(run_on(&args, &mut io, "linux"), 1, "{verb:?}");
+        drop(io);
+        let out: serde_json::Value = serde_json::from_slice(&captured.stdout.borrow()).unwrap();
+        assert_eq!(out["ok"], false, "{verb:?}");
+        out["error"].as_str().unwrap().to_string()
+    };
+    for verb in [vec!["connect", "--json"], vec!["connect", "--agent", "codex", "--json"], vec!["status", "--json"]] {
+        assert!(json_error(&io, &home, &verb).contains("loop connect --mcp-only"), "{verb:?}");
+    }
+    let _ = fs::remove_dir_all(&home);
+    // Before sign-in opens, the --json form names the command too, and nothing about the account.
+    let (closed, closed_home) = offer_io("closed-json", false);
+    assert_eq!(
+        json_error(&closed, &closed_home, &["connect", "--json"]),
+        "Impeccable Loop is only available on macOS.\nYour agents can still use Impeccable's tools here: `npx impeccable loop connect --mcp-only`."
+    );
+    let _ = fs::remove_dir_all(&closed_home);
 }
 
 #[test]
@@ -104,7 +168,22 @@ mod mac {
         let app = root.join(APP);
         fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         fs::copy("/bin/sleep", app.join("Contents/MacOS/Impeccable Loop")).unwrap();
+        fs::copy("/bin/echo", app.join("Contents/MacOS/loop-hook")).unwrap();
         fs::write(app.join("Contents/Info.plist"), format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Impeccable Loop</string><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"#)).unwrap();
+        // The Info.plist invalidates the copied binary's Apple signature, so macOS kills the
+        // launched bundle and shows a "damaged" dialog. Re-sign it ad hoc.
+        assert!(Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&app)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("/usr/bin/codesign")
+            .arg("--verify")
+            .arg(&app)
+            .status()
+            .unwrap()
+            .success());
         let zip = root.join("fixture.zip");
         assert!(Command::new("/usr/bin/ditto")
             .args(["-c", "-k", "--keepParent"])
@@ -242,8 +321,17 @@ mod mac {
             "1.0.0"
         );
         assert!(run_inner(&args("install"), &io, &pins, "macos")
-            .unwrap_err()
+            .unwrap()
             .contains("already installed"));
+        // Catches (#1466 review): install opening Loop while an update holds the lock,
+        // restarting the app the update is quitting or replacing.
+        {
+            let _held = install_lock(&apps).unwrap();
+            assert_eq!(
+                run_inner(&args("install"), &io, &pins, "macos").unwrap_err(),
+                "Another Loop install or update is in progress."
+            );
+        }
         assert!(run_inner(&args("update"), &io, &pins, "macos")
             .unwrap()
             .contains("already current"));
@@ -267,6 +355,68 @@ mod mac {
             "1.1.0"
         );
         clean(&apps);
+    }
+
+    fn quarantine(path: &Path) {
+        assert!(Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine", "0081;00000000;;"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
+    fn a_blocked_loop_is_reinstalled_and_one_still_blocked_says_so() {
+        // Catches (REN-1865): update calling a quarantined Loop "already current", which
+        // left macOS's "damaged" dialog in every agent session, and an update that put back
+        // a still-quarantined copy saying "Updated".
+        let source = Stage::new(&std::env::temp_dir()).unwrap();
+        let home = Stage::new(&std::env::temp_dir()).unwrap();
+        let bytes = fixture("1.0.0", &source.0);
+        let pins = pin("1.0.0", &bytes);
+        let (base, server) = serve(bytes.clone(), "1.0.0");
+        let mut io = io(&home.0, &base);
+        run_inner(&args("install"), &io, &pins, "macos").unwrap();
+        server.join().unwrap();
+        let helper = home
+            .0
+            .join("Applications")
+            .join(APP)
+            .join("Contents/MacOS/loop-hook");
+        quarantine(&helper);
+        let (base, server) = serve(bytes, "1.0.0");
+        io.env.insert("IMPECCABLE_DOWNLOAD_BASE".into(), base);
+        let result = run_inner(&args("update"), &io, &pins, "macos");
+        // Checked before the join: an update that never downloads would leave it waiting.
+        assert!(
+            result
+                .as_deref()
+                .is_ok_and(|r| !r.contains("already current")),
+            "{result:?}"
+        );
+        server.join().unwrap();
+        assert!(!crate::loop_connect::blocked(&helper));
+        // The release itself carries the flag: the update says Loop is still blocked.
+        quarantine(&helper);
+        quarantine(&source.0.join(APP).join("Contents/MacOS/loop-hook"));
+        let zip = source.0.join("quarantined.zip");
+        assert!(Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(source.0.join(APP))
+            .arg(&zip)
+            .status()
+            .unwrap()
+            .success());
+        let bytes = fs::read(&zip).unwrap();
+        let pins = pin("1.0.0", &bytes);
+        let (base, server) = serve(bytes, "1.0.0");
+        io.env.insert("IMPECCABLE_DOWNLOAD_BASE".into(), base);
+        let result = run_inner(&args("update"), &io, &pins, "macos");
+        server.join().unwrap();
+        assert!(result.is_err(), "{result:?}");
+        assert!(crate::loop_connect::blocked(&helper));
+        clean(&home.0.join("Applications"));
     }
 
     #[test]
@@ -390,14 +540,14 @@ fn after_install_never_connects_unasked_when_no_person_is_there() {
         home.to_string_lossy().into_owned(),
     )]);
     let (mut io, cap) = Io::captured("", home.clone(), env);
-    assert_eq!(after_install(&mut io, false), 0);
+    assert_eq!(after_install(&mut io, false, crate::loop_connect::Taste::Ask), 0);
     assert_eq!(
         String::from_utf8_lossy(&cap.stdout.borrow()),
         "Next: impeccable loop connect, so your agents bring their questions to Loop.\n"
     );
     assert!(!home.join(".claude").exists() && !home.join(".codex").exists());
     // --connect tries at once, and a failure names how to finish (no Loop app in this home).
-    assert_eq!(after_install(&mut io, true), 1);
+    assert_eq!(after_install(&mut io, true, crate::loop_connect::Taste::Ask), 1);
     let err = String::from_utf8_lossy(&cap.stderr.borrow()).into_owned();
     assert!(err.ends_with("Loop is installed. Run impeccable loop connect again once that is sorted.\n"), "{err}");
 }

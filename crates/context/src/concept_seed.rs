@@ -102,7 +102,9 @@ pub fn presentation_block(env: &Env, cwd: &str, scope: &str, reroll: usize, degr
     // after serving, before the wait; a single text card has neither.
     let when = if scope == "direction" && single_card { t::WAIT_NOW } else if code_led { t::WAIT_AFTER_SKETCHES } else { t::WAIT_AFTER_COMPS };
     let wait = fill(t::PRESENT_WAIT, &[("SQ", &sq), ("WHEN", when)]);
-    [t::PRESENTATION_HEADER, &present, comps, &wait, &build, t::PRESENT_FALLBACK].join("\n") + "\n"
+    // The ask step leads a first roll only: a re-roll follows answers already given.
+    let ask = if reroll == 0 { vec![t::PRESENT_ASK_FIRST] } else { vec![] };
+    [&[t::PRESENTATION_HEADER][..], &ask, &[present.as_str(), comps, &wait, &build, t::PRESENT_FALLBACK]].concat().join("\n") + "\n"
 }
 
 struct ApiBudget {
@@ -155,16 +157,11 @@ fn fetch_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, scope: &str, key: &s
     let qs: Vec<String> = params.iter().map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v))).collect();
     let url = format!("{}/roll?{}", api_base(env), qs.join("&"));
     let remaining = budget.remaining();
-    if remaining.is_zero() {
+    // Opted out: the roll API is not contacted.
+    if remaining.is_zero() || telemetry::telemetry_disabled(env, cwd) {
         return None;
     }
-    let mut req = telemetry::agent(&url, remaining).get(&url).set(telemetry::CLIENT_HEADER, &telemetry::client_header(env, cwd));
-    // Opted out: the roll is still the feature, so it is requested, and the
-    // server is told to record nothing for it.
-    if telemetry::telemetry_disabled(env, cwd) {
-        req = req.set(telemetry::TELEMETRY_HEADER, "off");
-    }
-    let res = req.call().ok()?;
+    let res = telemetry::agent(&url, remaining).get(&url).set(telemetry::CLIENT_HEADER, &telemetry::client_header(env, cwd)).call().ok()?;
     if res.status() < 200 || res.status() >= 300 {
         return None;
     }
@@ -620,7 +617,12 @@ fn render_roll(env: &Env, cwd: &str, budget: &mut ApiBudget, a: &SeedArgs) -> Re
             return Ok((scope, reroll, fill(t::DEGRADED_SAFER, &pairs), true, RollMeta { worlds: vec![], api: false, pool_revision: None, hand_id: None }));
         }
         let degraded_register = if register == Some("bolder") { t::DEGRADED_BOLDER.to_string() } else { String::new() };
+        let no_challengers = match telemetry::opt_out_reason(env, cwd) {
+            Some(reason) => t::DEGRADED_OPTED_OUT.replace("@@OPTOUT@@", &reason),
+            None => t::DEGRADED_UNREACHABLE.to_string(),
+        };
         let mut pairs = common.clone();
+        pairs.push(("NOCHALLENGERS", &no_challengers));
         pairs.push(("DEGRADEDHEADER", &degraded_header));
         pairs.push(("DEGRADEDREGISTER", &degraded_register));
         pairs.push(("ASSIGNED_OR_DEALT", &assigned_or_dealt));
@@ -1093,6 +1095,8 @@ mod tests {
         &out[at..]
     }
 
+    const ASK_FIRST_LINE: &str = "- Ask first: unless the user already answered this surface's questions in this session, ask them two or three product questions before you present this hand, through the structured question tool in one call (in chat, then wait for the answers, when there is none); new-work.md step 2 names them per mode. PRODUCT.md does not answer them.";
+
     const PRESENT_FIRST_LINE: &str = "- Present this hand on the decision page: write the options payload (`impeccable serve-question --schema` prints its shape), run `impeccable serve-question --start --payload <file>`, and open the URL it prints for the user.";
 
     #[test]
@@ -1104,7 +1108,11 @@ mod tests {
         let reference = tl(&proj).reference("k1").unwrap();
         assert!(out.contains(&format!("seed key k1.\nSEED REFERENCE: {reference}. Write this, never the key, wherever the seed is recorded (the surface brief's FORM line, build-phase start --direction); on this machine --from accepts it in place of the key.\nPRESENTATION (the decision round, condensed from new-work.md;")), "the reference, then the block, follow the restated line: {out}");
         let lines: Vec<&str> = block.trim_end().split('\n').collect();
-        assert_eq!(lines.len(), 6, "{block}");
+        assert_eq!(lines.len(), 7, "{block}");
+        // The ask step leads a first roll (REN-2754): it says ask, never confirm.
+        assert_eq!(lines[1], ASK_FIRST_LINE);
+        assert!(!lines[1].contains("confirm"), "{block}");
+        let lines: Vec<&str> = [&lines[..1], &lines[2..]].concat();
         assert_eq!(lines[1], PRESENT_FIRST_LINE);
         assert!(lines[2].starts_with("- With image generation, every card declares a comp under .impeccable/mocks/decision/, canon included, declined challengers excepted. Serve first"), "{block}");
         assert!(lines[2].contains("(a.png gets a.png.json)"), "{block}");
@@ -1128,6 +1136,7 @@ mod tests {
         assert_eq!(code, 0, "{out}");
         let block = presentation(&out);
         assert!(block.contains(PRESENT_FIRST_LINE), "{block}");
+        assert!(block.contains(ASK_FIRST_LINE), "a surface round asks too: {block}");
         assert!(block.contains("- With image generation, each dealt card declares a comp under .impeccable/mocks/decision/; serve first"), "{block}");
         assert!(block.contains("Without image generation, each card carries an HTML sketch: one self-contained file of the first viewport only"), "{block}");
         assert!(!block.contains("canon included"), "{block}");
@@ -1157,12 +1166,15 @@ mod tests {
         assert!(out.contains("source: degraded"), "{out}");
         let block = presentation(&out);
         assert!(block.contains(PRESENT_FIRST_LINE), "{block}");
+        assert!(block.contains(ASK_FIRST_LINE), "a degraded first roll asks too: {block}");
         assert!(block.contains("- This degraded hand goes on the page as a single text-only card with re-roll; it declares no comp."), "{block}");
         assert!(block.contains("- Right after serving, with no comp to generate first, hold `impeccable serve-question --wait --key <key>`."), "{block}");
         // Degraded safer keeps its lineup: the full-hand comp line, not one card.
         let (_, out) = seed(&proj, &skill, false, &["--scope", "direction", "--from", "k1", "--reroll", "1", "--register", "safer"]);
         let block = presentation(&out);
         assert!(block.contains("- Re-roll round:"), "{block}");
+        // A re-roll follows answers already given: no ask line.
+        assert!(!block.contains("- Ask first:"), "{block}");
         assert!(!block.contains("single text-only card"), "{block}");
         assert!(block.contains("every card declares a comp"), "{block}");
         let (_, out) = seed(&proj, &skill, false, &["--scope", "direction", "--from", "k1", "--reroll", "1", "--register", "bolder"]);
@@ -1377,15 +1389,15 @@ mod tests {
             assert!(out.contains("WORLD: settled (teletext-service, seeded from the catalog)."));
             assert!(!out.contains("QUALITY BAR:"));
             assert!(!out.contains("Microfiche"));
-            assert!(out.contains("COMPOSITION CHALLENGERS (identity-free;"), "{out}");
-            assert!(out.contains("Working layout"), "{out}");
-            assert!(out.contains("TELEMETRY:"), "{out}");
+            for part in ["COMPOSITION CHALLENGERS (identity-free;", "Working layout", "TELEMETRY:"] {
+                assert_eq!(out.contains(part), !off, "{out}");
+            }
+            assert_eq!(seen.lock().unwrap().len(), 1, "opted out, no request");
             let req = seen.lock().unwrap().last().unwrap().clone();
             assert_eq!(req.0, "GET");
             assert!(req.2.starts_with("impeccable/"));
-            assert_eq!(req.4, if off { "off" } else { "" });
+            assert_eq!(req.4, "");
         }
-        assert_eq!(seen.lock().unwrap().len(), 2);
         // A server that still sends worlds cannot leak them into the roll or ledger.
         let (base, _) = roll_api();
         let out = seed_api_options(&proj, &skill, &base, &["--scope", "surface", "--from", "k2"], true, false);
@@ -1502,17 +1514,15 @@ mod tests {
     }
 
     #[test]
-    fn opted_out_rolls_still_roll_and_tell_the_server_to_record_nothing() {
+    fn opted_out_rolls_never_contact_the_roll_api() {
         let (proj, skill) = fixture("opt-out", &[("mode-persuade", MODE_FILE)]);
         let (base, seen) = roll_api();
         let home = proj.join("home");
         std::fs::create_dir_all(home.join(".impeccable")).unwrap();
         std::fs::write(home.join(".impeccable/config.json"), r#"{"telemetry": false}"#).unwrap();
         let out = seed_api(&proj, &skill, &base, &["--scope", "direction", "--from", "k1"]);
-        assert!(out.contains("source: api;"), "the roll still happens: {out}");
-        let roll = seen.lock().unwrap()[0].clone();
-        assert_eq!(roll.0, "GET");
-        assert_eq!(roll.4, "off", "the server is told not to record it");
+        assert!(out.contains("telemetry is off (") && !out.contains("rerun this command once"), "{out}");
+        assert!(seen.lock().unwrap().is_empty(), "no roll request");
         // No telemetry fields are written, only the key behind the reference.
         let record: Value = serde_json::from_str(&std::fs::read_to_string(proj.join(".impeccable/questions/roll.json")).unwrap()).unwrap();
         assert!(record.get("poolRevision").is_none() && record.get("source").is_none(), "{record}");
