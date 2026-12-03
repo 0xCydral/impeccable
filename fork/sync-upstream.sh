@@ -8,13 +8,30 @@ dir="${IMPECCABLE_SYNC_DIR:-$HOME/.local/share/impeccable-sync}"
 log() { printf '%s %s\n' "$(date -Is)" "$*"; }
 
 give_up() {
+  local up
+  up="$(git rev-parse upstream/main)"
   git merge --abort 2>/dev/null || true
   git reset -q --hard origin/main
-  log "CONFLICT merging upstream $(git rev-parse --short upstream/main): $1; resolve by hand"
-  if command -v notify-send >/dev/null; then
-    notify-send "impeccable sync" "Upstream merge needs a hand: $1"
+  log "CONFLICT merging upstream ${up:0:9}: $1; resolve by hand"
+  # The timer runs hourly: alert once per upstream commit, not on every run.
+  if [ "$(cat .git/notified-upstream 2>/dev/null)" != "$up" ] && command -v notify-send >/dev/null; then
+    printf '%s\n' "$up" > .git/notified-upstream
+    notify_stuck "${up:0:9}" "$1"
   fi
   exit 1
+}
+
+# A persistent alert with buttons. notify-send -A waits for the click, and this oneshot unit's cgroup
+# is killed when it exits, so the waiting process runs in its own transient unit.
+notify_stuck() {
+  systemd-run --user --quiet --collect -- bash -c '
+    case "$(notify-send -a "impeccable sync" -i vcs-conflicting -u critical \
+        -A log="Show log" -A retry="Retry with Claude" \
+        "Upstream merge stuck at $1" "$2<br><a href=\"file://$3/.agent.log\">Agent log</a>")" in
+      log) konsole --hold -e journalctl --user -u impeccable-sync -n 80 --no-pager ;;
+      retry) rm -f "$3/.agent-failed-upstream" "$3/.git/notified-upstream"
+             systemctl --user start --no-block impeccable-sync ;;
+    esac' _ "$1" "$2" "$dir" || true
 }
 
 # Hand a failed merge to a headless Claude Code run, then check its work here instead of trusting its
@@ -22,8 +39,8 @@ give_up() {
 agent_fix() {
   local up prompt
   up="$(git rev-parse upstream/main)"
-  command -v claude >/dev/null || give_up "claude CLI not found"
-  [ "$(cat .agent-failed-upstream 2>/dev/null)" != "$up" ] || give_up "claude already failed on ${up:0:9}"
+  command -v claude >/dev/null || give_up "The claude CLI is not installed, so nobody tried the merge."
+  [ "$(cat .agent-failed-upstream 2>/dev/null)" != "$up" ] || give_up "Claude already tried this commit and could not merge it."
   log "$1 Handing it to claude."
   prompt="You are in $dir, a clone of the fork 0xCydral/impeccable, in the middle of merging pbakaus/impeccable upstream/main into main.
 $1
@@ -47,7 +64,7 @@ Do not push, do not touch files outside $dir, and do not add AI attribution to c
     log "claude merged upstream ${up:0:9}; pushed $(git rev-parse --short HEAD)"
   else
     printf '%s\n' "$up" > .agent-failed-upstream
-    give_up "claude could not land ${up:0:9}, see $dir/.agent.log"
+    give_up "Claude tried and could not finish the merge."
   fi
 }
 
