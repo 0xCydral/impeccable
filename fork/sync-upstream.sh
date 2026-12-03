@@ -48,7 +48,8 @@ Finish the merge:
 1. Resolve every conflict keeping both sides: upstream's changes and the fork's own additions (fork/, the decision page's Save, Re-roll palette and Notes in crates/context/src/serve_question.rs and question_page.rs, and their lines in skill/reference/new-work.md and docs/CLI-CONTRACT.md). Never drop a fork feature to make a conflict go away.
 2. Edit skill/, never the generated harness mirrors; regenerate them with bun run build:release.
 3. Stage the result and commit. Keep the message 'chore(sync): merge upstream main' for the merge, and use a separate commit for any follow-up fix.
-Do not push, do not touch files outside $dir, and do not add AI attribution to commits."
+Do not push, do not touch files outside $dir, and do not add AI attribution to commits.
+Tool limits: Bash allows only plain git and bun commands, one per call, run from $dir, with no cd, &&, ;, pipes or redirects (e.g. 'bun run build:release', 'git add -A'). Anything else is denied, so make every file change with the Edit or Write tools, never sed or a script."
   # The agent reads untrusted upstream diffs, so it gets the CLIProxy hub (claude-hub reads the hub key) and
   # nothing else: no keys, tokens or SSH agent from this environment, and no tool beyond reading, editing, git
   # and bun. The hub, not a single account's login, so an expired login no longer stops the merge.
