@@ -39,7 +39,7 @@
     "reference/mode-persuade.md": 4000,
     "reference/mode-read.md": 4750,
     "reference/new-work-comp.md": 15500,
-    "reference/new-work-world.md": 21250,
+    "reference/new-work-world.md": 21750,
     "reference/new-work.md": 35900,
     "reference/onboard.md": 8500,
     "reference/operate.md": 5500,
@@ -84,7 +84,7 @@
         "reference/new-work-world.md",
         "reference/craft-floor.md"
       ],
-      "max": 71000
+      "max": 71250
     },
     "first-run": {
       "loads": [
@@ -95,9 +95,9 @@
     }
   },
   "cli": {
-    "_doc": "Bytes the engine prints to the agent on a tiny fixture project (tests/token-budget.test.mjs builds it): the boot directives with almost no document text, and one clean hook acknowledgement. Growth here is directive growth.",
+    "_doc": "Bytes the engine prints to the agent on a tiny fixture project (tests/token-budget.test.mjs builds it): the boot directives with almost no document text, and a clean edit hook pass (must stay silent: 0 bytes).",
     "context": 2750,
     "context-target": 2800,
-    "hook-clean": 400
+    "hook-clean": 0
   }
 }
