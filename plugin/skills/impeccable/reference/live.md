@@ -4,6 +4,8 @@ Interactive live variant mode: select elements in the browser, pick a design act
 
 Requires a local checkout with an HMR dev server or a static HTML file. Probe a busy default port before starting another server. Production sites are unsupported: inspect them with `"<skill-base-dir>/scripts/impeccable" detect <url>` or the browser extension, and never weaken production CSP or browser security.
 
+If context printed PLAN: pro or PLAN: team, run `"<skill-base-dir>/scripts/impeccable" designer --wait` in the background beside the dev server; do what it prints, then rerun it.
+
 ## The contract (read once)
 
 Execute in order. No step skipped, no step reordered. Tool `_instructions` override this file, except a printed `live-wrap` with empty `--element-id` and `--classes` (drop both and use the bare-element rule).
