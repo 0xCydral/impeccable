@@ -196,17 +196,27 @@ describe('extension packaging', () => {
 });
 
 describe('Live in the builds', () => {
-  it('leaves Live out of the store and Firefox builds', () => {
+  // REN-2932: the store build carries the account and Live, held to production; Firefox stays the detector alone.
+  it('puts the account and Live in the store build, held to production, and leaves them out of Firefox', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'impeccable-live-builds-'));
     try {
       const source = path.join(ROOT, 'extension');
-      stageStore(source, path.join(dir, 'store'));
+      const store = stageStore(source, path.join(dir, 'store'));
       stageFirefox(source, path.join(dir, 'firefox'));
-      for (const build of ['store', 'firefox']) {
-        for (const file of ['worker', 'pill', 'capture', 'render', 'fence']) assert.equal(existsSync(path.join(dir, build, `account/live/${file}.js`)), false, `${build} ships ${file}.js`);
+      for (const file of ['worker', 'pill', 'capture', 'render', 'fence']) {
+        assert.equal(existsSync(path.join(dir, 'store', `account/live/${file}.js`)), true, `store ships ${file}.js`);
+        assert.equal(existsSync(path.join(dir, 'firefox', `account/live/${file}.js`)), false, `firefox ships ${file}.js`);
       }
-      assert.doesNotMatch(readFileSync(path.join(dir, 'store/background/chrome-worker.js'), 'utf8'), /^import .*account/m);
-      assert.match(readFileSync(path.join(dir, 'store/shared/build.js'), 'utf8'), /account: false/);
+      assert.match(readFileSync(path.join(dir, 'store/background/chrome-worker.js'), 'utf8'), /^import '\.\.\/account\/worker\.js';/m);
+      assert.match(readFileSync(path.join(dir, 'store/shared/build.js'), 'utf8'), /account: true, devHosts: false, agent: true/, 'production alone, the agent’s line included');
+      for (const permission of ['identity', 'alarms', 'notifications', 'nativeMessaging']) assert.ok(store.permissions.includes(permission), permission);
+      assert.equal('key' in store, false, 'the store gives the id');
+      // Content scripts on production hosts only; Live's fence on loopback alone, where Live runs.
+      const fence = store.content_scripts.find((entry) => entry.js.includes('account/live/fence.js'));
+      assert.ok(fence?.matches.includes('http://localhost/*'));
+      for (const entry of store.content_scripts.filter((e) => e !== fence)) {
+        for (const match of entry.matches) assert.match(match, /^https:\/\/(impeccable\.reviews|app\.impeccable\.style)\//, `${entry.js}: ${match}`);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -863,6 +873,17 @@ describe('extension instruments', () => {
     assert.ok(order.indexOf('check-quiet') > -1 && order.indexOf('check-quiet') < order.indexOf('scan'), 'quiet before the scan');
     assert.deepEqual(badges, [''], 'the badge shows the page once, at the end');
     assert.deepEqual(answer.rows.map((r) => r.box), [box]);
+  });
+
+  // Catches (REN-3145) "Design wasn't checked" on a pick whose own design misses were found, because a counted rule
+  // elsewhere on the page might also apply: the misses stand, design is never called fine, and the answer says so.
+  it('keeps a pick’s design misses when a rule elsewhere may also apply, and never calls its design fine', async () => {
+    const row = { n: 1, kind: 'design', what: 'Low contrast text', fix: '', where: '.card p', detail: '2.4:1', box: null };
+    const withRows = await checkHarness({ shown: { ok: true, unsure: true, rows: [row] } }).context.impeccableLooks.check(7, { selector: '.card' });
+    assert.equal(withRows.ok, true);
+    assert.deepEqual([withRows.rows.map((r) => r.what), withRows.checked.includes('design'), withRows.missed.includes('design'), withRows.elsewhere], [['Low contrast text'], true, false, true]);
+    const without = await checkHarness({ shown: { ok: true, unsure: true, rows: [] } }).context.impeccableLooks.check(7, { selector: '.card' });
+    assert.deepEqual([without.checked.includes('design'), without.missed.includes('design'), without.elsewhere], [false, false, true], 'no design rows: neither fine nor unchecked, and it says why');
   });
 
   it('lets a navigation during a pick\'s check clear the badge', async () => {

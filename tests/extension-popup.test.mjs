@@ -1002,6 +1002,36 @@ test('the side panel’s cog opens the account in the panel: the email, a way to
   assert.deepEqual([issue(), cog().attributes['aria-expanded']], [['https://github.com/pbakaus/impeccable/issues/new', ['body'], true, false], 'false']);
 });
 
+// What the persona typed in, said at the end: the fields it knows, and never as if that list were whole when it may not
+// be (focus that moved as it typed; Greptile on #1960).
+test('the end says the fields the persona typed in, and that there may be others when it may have missed some', async () => {
+  const { COPY } = await import('../extension/walks/panel/copy.js');
+  assert.equal(COPY.end.leftTyped('Mira', ['Email', '']), 'Mira typed in “Email” and another field. The page may still save that text.');
+  assert.equal(COPY.end.leftTyped('Mira', ['Email'], true), 'Mira typed in “Email” and maybe other fields. The page may still save that text.');
+});
+
+// Paul's try of the guard chain (8 Dec): the sites his agent may always use were only behind a right-click. Signed in
+// with Pro, the cog opens Options, where they're kept; signed out, or without Pro, it offers nothing of the kind.
+test('the side panel’s cog opens the sites your agent may use, signed in with Pro only', async () => {
+  const pro = await sidePanel({ view: STUBS.idle, status: { ...signedIn, pro: true } });
+  await pro.press('settings');
+  await pro.press('agent-sites');
+  assert.deepEqual([pro.opened, pro.acts().includes('agent-sites')], [['options'], false], 'Options opens and the menu closes');
+  const without = await sidePanel({ view: STUBS.idle, status: { ...signedIn, pro: false } });
+  if (without.acts().includes('settings')) await without.press('settings');
+  assert.equal(without.acts().includes('agent-sites'), false, 'no Pro');
+  const out = await sidePanel({ view: STUBS['signed-out'], status: { ok: true, available: true, signedIn: false } });
+  await out.press('settings');
+  assert.equal(out.acts().includes('agent-sites'), false, 'signed out');
+});
+
+test('Options shows the sites your agent may always use even before there are any, and says how one is added', async () => {
+  const page = await optionsPage(() => PRODUCTION_STATUS);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual([page.el('agent-sites').hidden, page.el('agent-sites-label').textContent, page.el('agent-sites-none').hidden, page.el('agent-sites-none').textContent],
+    [false, 'Sites your agent may always use', false, 'None yet. Your agent asks you the first time it uses a site.']);
+});
+
 // Before Pro too, in every state of Scan: a page no extension can read has no other way to report it.
 for (const [label, status, shown, called] of [
   // What people see before launch: the cog may not say there is an account.
@@ -1669,9 +1699,10 @@ test('the side panel’s first run shows once: Before you start, then the tab gr
   assert.equal(next.body.dataset.screen, 'home');
 });
 
-test('the store build’s side panel asks nothing of an account and offers only the detector and the cog', async () => {
-  const h = await sidePanel({ view: STUBS['signed-out'], status: signedIn, root: stagedStore() });
-  assert.deepEqual([h.sent.filter((m) => m.account), h.acts(), h.body.dataset.account], [[], ['settings'], 'off']);
+// REN-2932: the store build carries the account, and signs in against production once the server offers sign-in.
+test('the store build’s side panel signs in like the developer build once production offers it', async () => {
+  const h = await sidePanel({ view: STUBS.idle, status: signedIn, root: stagedStore(), personas: [{ name: 'Mira', role: '', slug: 'mira' }] });
+  assert.deepEqual([h.sent.some((m) => m.account === 'status'), h.body.dataset.screen], [true, 'home']);
 });
 
 /* ------------------------------ the detector: "Scan is the welcome" (REN-2575) ------------------------------ */
@@ -2115,17 +2146,57 @@ test('Settings lists the rules turned off by name, and Turn on brings one back',
   assert.equal(h.node('rules-off').hidden, true, 'nothing turned off: no list');
 });
 
-// The launch gate: a build without the account shows nothing of sign-in or Pro, in the side panel or the popup.
+// The launch gate: while production doesn't offer sign-in, the store build shows nothing of sign-in or Pro, in the side
+// panel or the popup (REN-2932: the account is in the build, held back by the server's word alone).
 const PRO = /\bPro\b|sign.?in/i;
-test('the store build’s side panel shows no sign-in and no Pro', async () => {
+test('the store build’s side panel shows no sign-in and no Pro while production offers no sign-in', async () => {
   const store = stagedStore();
-  const h = await sidePanel({ view: STUBS['signed-out'], status: signedIn, root: store });
+  const h = await sidePanel({ view: STUBS['signed-out'], status: { ok: true, available: false }, root: store });
   assert.equal(h.body.dataset.screen, 'terminal');
+  assert.deepEqual(h.acts(), ['settings'], 'the detector and the cog alone');
   assert.doesNotMatch(words(h.body), PRO);
   assert.doesNotMatch(words(h.body), /npx|terminal/i, 'the detector alone: no command to copy');
   const page = readFileSync(path.join(store, 'walks/panel/panel.html'), 'utf8').replace(/<!--[\s\S]*?-->/g, '');
   assert.doesNotMatch(page.replace(/<[^>]+>/g, ' '), PRO);
   assert.doesNotMatch(readFileSync(path.join(store, 'popup/popup.js'), 'utf8') + readFileSync(path.join(store, 'shared/findings-list.js'), 'utf8'), /['"`][^'"`]*\b(Pro|Sign in)\b[^'"`]*['"`]/);
+});
+
+// The Options page (right-click the toolbar icon) is in the store build too: it offers no sign-in until the server does.
+async function storeOptionsPage(sources, status) {
+  const els = {};
+  const el = (id) => (els[id] ??= { id, hidden: false, textContent: '', value: '', listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; }, replaceChildren() {}, setAttribute() {} });
+  const context = {
+    document: { getElementById: el, body: { dataset: {} }, createElement: () => el(Math.random().toString()) },
+    chrome: {
+      runtime: { lastError: null, sendMessage: (msg, done) => done(msg.account === 'status' ? status : null) },
+      storage: { local: { get: async () => ({}), set: async () => {} }, onChanged: { addListener() {} } },
+    },
+    URL,
+  };
+  context.globalThis = context;
+  vm.createContext(context);
+  for (const source of sources) vm.runInContext(source, context);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  return el;
+}
+
+test('the store build’s Options page shows no account while production offers no sign-in, and Sign in with Pro once it does', async () => {
+  const store = stagedStore();
+  const sources = ['popup/words.js', 'popup/settings.js'].map((file) => readFileSync(path.join(store, file), 'utf8'));
+  const off = await storeOptionsPage(sources, { ok: true, available: false });
+  assert.deepEqual([off('account-label').hidden, off('btn-account').hidden], [true, true]);
+  const on = await storeOptionsPage(sources, { ok: true, available: true });
+  assert.deepEqual([on('account-label').hidden, on('btn-account').hidden, on('btn-account').textContent], [false, false, 'Sign in with Pro']);
+  // The rows set a `display` of their own, which would show the Server field and an empty list of sites regardless.
+  assert.match(readFileSync(path.join(store, 'popup/settings.html'), 'utf8'), /\[hidden\] \{ display: none !important; \}/);
+});
+
+// Once production offers sign-in, the store build has the signed-out home: every tool, and Journeys with its sign-in.
+test('the store build’s side panel opens the signed-out home once production offers sign-in', async () => {
+  const h = await sidePanel({ view: STUBS['signed-out'], status: { ok: true, available: true, signedIn: false }, root: stagedStore() });
+  assert.equal(h.body.dataset.screen, 'signed-out');
+  assert.deepEqual(h.acts().filter((act) => /^out-|^sign-in$/.test(act)).sort(), ['out-align', 'out-focus', 'out-heat', 'out-slop', 'sign-in']);
+  assert.match(words(h.body), /Before you ship.*Sign in with Pro/s);
 });
 
 test('the Firefox popup shows no sign-in and no Pro', async () => {
@@ -2148,6 +2219,15 @@ test('signed out, the side panel shows the page it is on, the home of tools, and
   assert.match(words(h.app.querySelector('[data-act="sign-in"]')), /Journeys[\s\S]*Sign in with Pro/);
   await h.press('sign-in');
   assert.ok(h.sent.some((m) => m.account === 'sign-in'));
+});
+
+// Abdul's copy (8 Dec): a failed sign-in in a copy no server lets in says so, not "try again"; any other failure says try again.
+test('a failed sign-in says when it is this copy of the extension, and try again otherwise', async () => {
+  for (const [why, line] of [['copy', /This copy of Impeccable can’t sign in\. Install Impeccable from the Chrome Web Store\./], ['cancelled', /Sign-in didn’t finish\. Try again\./]]) {
+    const h = await sidePanel({ view: STUBS['signed-out'], status: { ok: true, available: true, signedIn: false }, signIn: { ok: false, why } });
+    await h.press('sign-in');
+    assert.match(words(h.app), line, why);
+  }
 });
 
 // Catches Scan alone for good after a reload: the panel's first status came before a cold server answered, and the
@@ -2184,15 +2264,16 @@ for (const [label, status] of [['no account', { ok: true, available: false }], [
 
 // The Options page of a build loaded unpacked, with the worker's answers stubbed: `answer(msg)` answers each message,
 // and every message is kept in order.
-async function optionsPage(answer) {
+async function optionsPage(answer, { sites = [] } = {}) {
   const els = {};
-  const el = (id) => (els[id] ??= { id, hidden: false, textContent: '', value: '', listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; }, replaceChildren() {}, setAttribute() {} });
+  const el = (id) => (els[id] ??= { id, hidden: false, textContent: '', value: '', listeners: {}, children: [], addEventListener(type, fn) { this.listeners[type] = fn; }, replaceChildren(...kids) { this.children = kids; }, append(...kids) { this.children.push(...kids); }, setAttribute() {} });
+  const written = [];
   const sent = [];
   const context = {
     document: { getElementById: el, body: { dataset: {} }, createElement: () => el(Math.random().toString()) },
     chrome: {
       runtime: { lastError: null, sendMessage: (msg, done) => { sent.push(msg); Promise.resolve(answer(msg)).then(done); } },
-      storage: { local: { get: async () => ({}), set: async () => {} }, onChanged: { addListener() {} } },
+      storage: { local: { get: async () => ({ agentSites: sites }), set: async (values) => { written.push(values); } }, onChanged: { addListener() {} } },
     },
     URL,
   };
@@ -2200,9 +2281,21 @@ async function optionsPage(answer) {
   vm.createContext(context);
   for (const file of ['popup/words.js', 'popup/settings.js']) vm.runInContext(readFileSync(path.join(SOURCE, file), 'utf8'), context);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  return { el, sent };
+  return { el, sent, written };
 }
 const PRODUCTION_STATUS = { ok: true, available: true, signedIn: false, server: 'https://api.impeccable.style', unpacked: true };
+
+// Greptile on #1932: Options' Remove wrote the list from its own page, and could undo an Always allow saved meanwhile,
+// or be undone by one. It asks the worker, the list's one writer, and writes nothing itself.
+test('Options removes a site your agent may always use through the worker, never by writing the list itself', async () => {
+  const page = await optionsPage(() => PRODUCTION_STATUS, { sites: ['https://linear.app', 'https://figma.com'] });
+  const rows = page.el('agent-sites-list').children;
+  assert.equal(rows.length, 2);
+  const remove = rows[1].children[1];
+  await remove.listeners.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(page.sent.filter((m) => m.account === 'forget-site'))), [{ account: 'forget-site', origin: 'https://figma.com' }]);
+  assert.equal(page.written.length, 0);
+});
 
 // Paul's report (7 Dec): typing staging into Server and pressing Sign in signed in to production.
 test('Options signs in to the server typed in its field, even when Sign in is pressed before the field commits', async () => {
