@@ -23,10 +23,21 @@
     $('account-email').hidden = !signedIn || !next?.email;
     $('btn-account').textContent = signedIn ? WORDS.signOut : WORDS.signIn;
     $('btn-account').hidden = !next?.ok || !offered;
+    // The store reviewer's way in: only while signed out and the server says its reviewer sign-in is open, so nobody
+    // sees it outside a review window. The server decides the rest.
+    $('btn-reviewer').textContent = WORDS.reviewer;
+    $('btn-reviewer').hidden = signedIn || next?.available !== true || next?.reviewer !== true;
     $('account-server-row').hidden = typeof next?.server !== 'string';
     if (typeof next?.server === 'string') $('account-server').value = next.server;
   }
   const say = (text) => { $('account-error').textContent = text; };
+  // A sign-in's answer. Signed in, yet the account didn't load: the server took the sign-in but refused the account a
+  // moment later (a switch still reaching every server, say), so it says so rather than showing an empty sign-in.
+  const signedInAs = (answer) => {
+    if (!answer?.ok) { say(answer?.why === 'copy' ? WORDS.copy : WORDS.failed); return; }
+    draw(answer);
+    if (answer.signedIn === true && !answer.email) say(WORDS.unread);
+  };
 
   // The Server field takes a new address on Return or when it loses focus. Sign in waits for that change, so it signs
   // in to the address shown, never the one before it. A refused address says so and the field shows the server again.
@@ -55,7 +66,16 @@
     if (status?.signedIn === true) return;
     if (status?.available !== true) { say(WORDS.signInUnavailable); return; }
     const answer = await ask('sign-in');
-    if (answer?.ok) draw(answer); else say(answer?.why === 'copy' ? WORDS.copy : WORDS.failed);
+    signedInAs(answer);
+  });
+  $('btn-reviewer').addEventListener('click', async () => {
+    say('');
+    // As Sign in does: a Server change still on its way lands first, so the sign-in opens the server it will answer to.
+    if (!$('account-server-row').hidden && !(await changeServer($('account-server').value))) return;
+    if (status?.signedIn === true) return;
+    if (status?.available !== true || status?.reviewer !== true) { say(WORDS.signInUnavailable); return; }
+    const answer = await ask('sign-in', { reviewer: true });
+    signedInAs(answer);
   });
   $('account-server').addEventListener('change', (event) => { say(''); void changeServer(event.target.value); });
   void ask('status').then(draw);

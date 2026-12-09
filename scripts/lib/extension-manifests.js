@@ -35,7 +35,10 @@ const ACCOUNT_PERMISSIONS = ['identity', 'alarms', 'notifications'];
 /** The line to Loop (account/live/loop.js REN-2916) and the person's own CLI (walks/agent.js REN-2053, REN-3189). */
 const AGENT_PERMISSIONS = ['nativeMessaging'];
 
-/** The store manifest: no key (the store gives the id), content scripts on production hosts only (and Live's fence on loopback). */
+/**
+ * The store manifest: no key (the store gives the id), content scripts on production hosts only (and Live's fence on
+ * loopback).
+ */
 export function storeManifest(source) {
   const { key: _key, content_scripts: scripts = [], ...rest } = source;
   const kept = onlyStoreHosts(scripts);
@@ -49,8 +52,9 @@ export const isStoreFile = (rel) => notListing(rel);
 const isFirefoxFile = (rel) => notListing(rel) && !isAccountFile(rel) && !isWalkFile(rel) && !['background/chrome-worker.js', 'shared/build.js'].includes(rel);
 
 /** The lines the store build changes: production alone, never another server (account/flow.js `issuerAllowed`). */
+const SOURCE_BUILD = 'export const BUILD = { account: true, devHosts: true, agent: true };';
 const STORE_LINES = {
-  'shared/build.js': ['export const BUILD = { account: true, devHosts: true, agent: true };', 'export const BUILD = { account: true, devHosts: false, agent: true };'],
+  'shared/build.js': [SOURCE_BUILD, 'export const BUILD = { account: true, devHosts: false, agent: true };'],
 };
 
 /** Replaces `line` in `file` with `instead`; a line not found exactly as written stops the build. */
@@ -74,6 +78,19 @@ const sourceManifest = (from) => JSON.parse(fs.readFileSync(path.join(from, 'man
 export function stageStore(from, to) {
   const manifest = stage(from, to, isStoreFile, storeManifest(sourceManifest(from)));
   for (const [rel, change] of Object.entries(STORE_LINES)) rewrite(path.join(to, rel), change);
+  return manifest;
+}
+
+/**
+ * The store build with the source manifest's public key kept, for testing it unpacked before upload: the key pins the
+ * one unpacked ID the server's sign-in knows, where an unpacked copy of the store build gets a random one and every
+ * sign-in is refused. Never uploaded: the store refuses a key.
+ */
+export function stageReviewerTest(from, to) {
+  const { key } = sourceManifest(from);
+  if (!key) throw new Error(`${path.join(from, 'manifest.json')} has no key: the reviewer-test build would get a random ID`);
+  const manifest = { ...stageStore(from, to), key };
+  fs.writeFileSync(path.join(to, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
   return manifest;
 }
 
