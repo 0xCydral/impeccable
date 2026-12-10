@@ -346,17 +346,18 @@ fn set_unlocked(path: &Path, id: &str, on: bool) -> Result<bool> {
     Ok(true)
 }
 
-/// The user-level rule file each agent installed here reads alongside a repository's
-/// own (REN-2056; checked against each harness's docs, 16 Nov 2026), named for
-/// people. An agent counts as installed when its config folder exists.
-/// - Claude Code: `CLAUDE.md` in `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
+/// The user-level rule file each block-based agent installed here reads alongside a repository's
+/// own (REN-2056; checked against each harness's docs, 16 Nov 2026), named for people. An agent
+/// counts as installed when its config folder exists.
+/// - Claude Code is hook-only (`claude_session.rs`): its lines reach each session via its
+///   user-level `SessionStart` hook in `settings.json`, never a block in `CLAUDE.md`.
 /// - Codex: `AGENTS.override.md` in `$CODEX_HOME` (else `~/.codex`) when it exists, since
 ///   Codex then reads it instead, else `AGENTS.md`.
 /// - Gemini CLI: `~/.gemini/GEMINI.md`.
 /// - GitHub Copilot (CLI and VS Code): `copilot-instructions.md` in `$COPILOT_HOME`, else
 ///   `~/.copilot`.
-/// - opencode: `~/.config/opencode/AGENTS.md` only when it already exists. Without it,
-///   opencode reads `~/.claude/CLAUDE.md`, which creating it would turn off.
+/// - opencode: `~/.config/opencode/AGENTS.md` (its own file, never piggybacking on
+///   `~/.claude/CLAUDE.md`).
 ///
 /// Cursor CLI rules are managed by Loop connect in ~/.cursor/rules/impeccable.mdc.
 /// Cursor editor user rules stay in its settings.
@@ -364,10 +365,6 @@ pub(crate) fn user_rule_files(io: &impeccable_common::Io) -> Vec<(&'static str, 
     let home = PathBuf::from(impeccable_context::util::homedir(&io.env));
     let var = |k: &str| io.env.get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let mut out = Vec::new();
-    let claude = var("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
-    if claude.is_dir() {
-        out.push(("Claude Code", claude.join("CLAUDE.md")));
-    }
     let codex = var("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
     if codex.is_dir() {
         let over = codex.join("AGENTS.override.md");
@@ -381,9 +378,9 @@ pub(crate) fn user_rule_files(io: &impeccable_common::Io) -> Vec<(&'static str, 
     if copilot.is_dir() {
         out.push(("GitHub Copilot", copilot.join("copilot-instructions.md")));
     }
-    let opencode = var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("opencode").join("AGENTS.md");
-    if opencode.is_file() {
-        out.push(("opencode", opencode));
+    let opencode = var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("opencode");
+    if opencode.is_dir() {
+        out.push(("opencode", opencode.join("AGENTS.md")));
     }
     out
 }
@@ -426,7 +423,7 @@ pub(crate) fn write_cursor(path: &Path, on: &[&str]) -> Result<bool> {
         }
         // A rule there that isn't ours (no header of ours) is left as it is.
         if before.as_ref().is_some_and(|b| !b.starts_with(CURSOR_HEAD)) {
-            return Err("a Cursor rule of that name is already there".into());
+            return Err("a Grok Build rule of that name is already there".into());
         }
         let start = before.clone().unwrap_or_else(|| CURSOR_HEAD.to_string());
         let after = with_switches(&start, on)?;
@@ -484,7 +481,7 @@ pub(crate) fn listing(io: &impeccable_common::Io) -> String {
     let mut files: Vec<(&str, PathBuf, Option<String>)> =
         user_rule_files(io).into_iter().map(|(n, f)| (n, f, None)).collect();
     if let Some(cursor) = cursor_personal_file(io) {
-        files.push(("Cursor", cursor, Some(format!("this repository's {CURSOR_RULE}"))));
+        files.push(("Grok Build", cursor, Some(format!("this repository's {CURSOR_RULE}"))));
     }
     if files.is_empty() {
         return "No agent's user-level rule file found.\n".into();
